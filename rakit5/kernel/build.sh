@@ -38,12 +38,22 @@ r32=326e6d4b31cc8c4e3adcf54672735d6f20a60503
 ap=https://android.googlesource.com/platform/prebuilts
 download "$cache/kirisakura.tar.gz" "https://codeload.github.com/freak07/Kirisakura_ANAKIN_ROG5/tar.gz/$krevision"
 check 9f82b930ef1a12d767976bf0b219186757a0d16f08519fad747cd7c2e8627525 "$cache/kirisakura.tar.gz"
+wgrev=18fbcd68a35a892527345dc5679d0b2d860ee004
+download "$cache/wireguard.tar.gz" "https://codeload.github.com/WireGuard/wireguard-linux-compat/tar.gz/$wgrev"
+check 4a0906d4348697d9642452e1813dc9295cba8fe7b7eb0dc6b03a5b2cbf699dc1 "$cache/wireguard.tar.gz"
 download "$cache/clang14.tar.gz" "$ap/clang/host/linux-x86/+archive/$crevision/clang-r450784e.tar.gz"
 download "$cache/gcc64.tar.gz" "$ap/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/$r64.tar.gz"
 download "$cache/gcc32.tar.gz" "$ap/gcc/linux-x86/arm/arm-linux-androideabi-4.9/+archive/$r32.tar.gz"
 python3 "$srcdir/periksa-arsip.py" "$cache"
 mkdir -p "$build/gcc64" "$build/gcc32"
 tar -xzf "$cache/kirisakura.tar.gz" --strip-components=1 -C "$src"
+# Use the upstream integration's config edits with a checked, pinned source.
+mkdir -p "$src/net/wireguard"
+tar -xzf "$cache/wireguard.tar.gz" -C "$src/net/wireguard" --strip-components=2 "wireguard-linux-compat-$wgrev/src"
+grep -Fxq '#define WIREGUARD_VERSION "1.0.20220627"' "$src/net/wireguard/version.h"
+sed -i 's/tristate/bool/;s/default m/default y/;' "$src/net/wireguard/Kconfig"
+test -f "$src/scripts/fetch-latest-wireguard.sh"
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$src/scripts/fetch-latest-wireguard.sh"
 tar -xzf "$cache/clang14.tar.gz" -C "$clang"
 tar -xzf "$cache/gcc64.tar.gz" -C "$build/gcc64"
 tar -xzf "$cache/gcc32.tar.gz" -C "$build/gcc32"
@@ -74,7 +84,7 @@ kmake() {
         HOSTAR="$clang/bin/llvm-ar" HOSTLD="$clang/bin/ld.lld" "$@"
 }
 kmake kirisakura_defconfig
-for key in 'CONFIG_MACH_ASUS_ZS673KS=y' 'CONFIG_ARCH_LAHAINA=y' 'CONFIG_CLANG_VERSION=140007' \
+for key in 'CONFIG_MACH_ASUS_ZS673KS=y' 'CONFIG_ARCH_LAHAINA=y' 'CONFIG_WIREGUARD=y' 'CONFIG_CLANG_VERSION=140007' \
            'CONFIG_LOCALVERSION="-Kirisakura_ANAKIN_T_1.0.1"' 'CONFIG_LOCALVERSION_AUTO=y' \
            'CONFIG_LTO_CLANG=y' 'CONFIG_THINLTO=y' 'CONFIG_CFI_CLANG=y' 'CONFIG_IKCONFIG=y' \
            'CONFIG_IKCONFIG_PROC=y' 'CONFIG_MODVERSIONS=y' 'CONFIG_SECURITY_SELINUX=y'; do
@@ -90,8 +100,14 @@ grep -aFq "Linux version $release (rakit5@anakin-ww242)" "$dist/Image" || die 'I
 cp "$out/.config" "$dist/kernel.config"
 sh scripts/extract-ikconfig "$dist/Image" > "$build/embedded.config"
 cmp "$build/embedded.config" "$dist/kernel.config" || die "IKCONFIG bukan konfigurasi aktual."
-printf '%s\n' "kernel=$krevision" "clang=$crevision" "gcc64=$r64" "gcc32=$r32" > "$dist/sumber.txt"
+printf '%s\n' "kernel=$krevision" "clang=$crevision" "gcc64=$r64" "gcc32=$r32" "wireguard=$wgrev" > "$dist/sumber.txt"
 cp "$srcdir/identitas.patch" "$dist/"
+# Try to provide the two loadable modules for ABI analysis. No installer is included.
+if kmake "-j$jobs" -s modules; then
+    find "$out" -type f \( -name focaltech_fts_rog2.ko -o -name sx932x_2nd.ko \) -exec cp '{}' "$dist/" \;
+else
+    echo '::warning::Module build incomplete. Do not use for installation.'
+fi
 if [[ -s "$out/Module.symvers" ]]; then cp "$out/Module.symvers" "$dist/"; fi
 if [[ -s "$out/vmlinux.symvers" ]]; then cp "$out/vmlinux.symvers" "$dist/"; fi
 # Keep exported symbol versions for local comparison with vendor modules.
