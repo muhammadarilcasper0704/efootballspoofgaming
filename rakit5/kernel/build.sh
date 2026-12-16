@@ -16,7 +16,9 @@ done
 mkdir -p "$output/cache"
 build=$(mktemp -d "$output/kernel-XXXXXXXX")
 cache="$output/cache"
-src="$build/src"
+# The downstream audio/pinctrl symlinks point to kernel/msm-5.4 from the Android tree root.
+src="$build/kernel/msm-5.4"
+export GIT_CEILING_DIRECTORIES="$build"
 out="$build/obj"
 clang="$build/clang"
 dist="$build/dist"
@@ -47,6 +49,10 @@ download "$cache/gcc32.tar.gz" "$ap/gcc/linux-x86/arm/arm-linux-androideabi-4.9/
 python3 "$srcdir/periksa-arsip.py" "$cache"
 mkdir -p "$build/gcc64" "$build/gcc32"
 tar -xzf "$cache/kirisakura.tar.gz" --strip-components=1 -C "$src"
+for header in core.h pinctrl-utils.h; do
+    target="$src/techpack/audio/soc/$header"
+    [[ -f "$target" && "$target" -ef "$src/drivers/pinctrl/$header" ]] || die "Tautan audio ke $header tidak sesuai."
+done
 # Use the upstream integration's config edits with a checked, pinned source.
 mkdir -p "$src/net/wireguard"
 tar -xzf "$cache/wireguard.tar.gz" -C "$src/net/wireguard" --strip-components=2 "wireguard-linux-compat-$wgrev/src"
@@ -91,10 +97,13 @@ for key in 'CONFIG_MACH_ASUS_ZS673KS=y' 'CONFIG_ARCH_LAHAINA=y' 'CONFIG_WIREGUAR
     grep -Fxq "$key" "$out/.config" || die "Konfigurasi tidak cocok. $key"
 done
 diff -u "$def" "$out/.config" > "$dist/config.diff" || [[ $? == 1 ]]
-kmake "-j$jobs" -s Image
+kmake -s prepare
 release='5.4.251-Kirisakura_ANAKIN_T_1.0.1-18629-g6928989c2863'
 grep -Fxq "#define UTS_RELEASE \"$release\"" "$out/include/generated/utsrelease.h" || die 'UTS_RELEASE berubah.'
+echo "Building ARM64 Image for $release"
+kmake "-j$jobs" -s Image
 cp "$out/arch/arm64/boot/Image" "$dist/Image"
+echo "IMAGE_BYTES=$(stat -c %s "$dist/Image")"
 grep -aFq 'Rakit5 WW242 K251 v2' "$dist/Image" || die 'Penanda kernel tidak ada.'
 grep -aFq "Linux version $release (rakit5@anakin-ww242)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
 cp "$out/.config" "$dist/kernel.config"
