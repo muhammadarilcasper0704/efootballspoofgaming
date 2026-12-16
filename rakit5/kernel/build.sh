@@ -72,14 +72,15 @@ export CLANG_TRIPLE=aarch64-linux-gnu-
 export CROSS_COMPILE="$build/gcc64/bin/aarch64-linux-android-"
 export CROSS_COMPILE_COMPAT="$build/gcc32/bin/arm-linux-androideabi-"
 export CROSS_COMPILE_ARM32="$CROSS_COMPILE_COMPAT"
-export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-ww242 KBUILD_BUILD_VERSION=2
+export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-audit KBUILD_BUILD_VERSION=3
 export LOCALVERSION=
 unset KBUILD_OUTPUT KCONFIG_CONFIG LLVM_IAS KCFLAGS LD CC DTC_EXT
 test -x "${CROSS_COMPILE}as" && test -x "${CROSS_COMPILE_COMPAT}as" || die "Binutils tidak lengkap."
 clang --version | grep -F 'clang version 14.0.7' || die 'Perlu Clang 14.0.7 r450784e.'
 cd "$src"
 patch --batch --forward --fuzz=0 -p1 -i "$srcdir/identitas.patch"
-grep -Fq 'Rakit5 WW242 K251 v2' init/main.c || die 'Penanda tidak masuk.'
+sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v3 AUDIT/' init/main.c
+grep -Fq 'Rakit5 WW242 K251 v3 AUDIT' init/main.c || die 'Penanda tidak masuk.'
 # Keep the existing UTS release for the vendor modules. Identify our build using /proc/version.
 printf '%s\n' '-18629-g6928989c2863' > .scmversion
 kmake() {
@@ -90,7 +91,12 @@ kmake() {
         HOSTAR="$clang/bin/llvm-ar" HOSTLD="$clang/bin/ld.lld" "$@"
 }
 kmake kirisakura_defconfig
-for key in 'CONFIG_MACH_ASUS_ZS673KS=y' 'CONFIG_ARCH_LAHAINA=y' 'CONFIG_WIREGUARD=y' 'CONFIG_CLANG_VERSION=140007' \
+# FCM 5, kernel_config_r_5.4 for Android 14 AP2A. Record the real Kconfig output.
+cp "$out/.config" "$build/before-audit.config"
+bash scripts/config --file "$out/.config" --enable AUDIT
+kmake olddefconfig
+diff -u "$build/before-audit.config" "$out/.config" > "$dist/audit.diff" || [[ $? == 1 ]]
+for key in 'CONFIG_AUDIT=y' 'CONFIG_AUDITSYSCALL=y' 'CONFIG_MACH_ASUS_ZS673KS=y' 'CONFIG_ARCH_LAHAINA=y' 'CONFIG_WIREGUARD=y' 'CONFIG_CLANG_VERSION=140007' \
            'CONFIG_LOCALVERSION="-Kirisakura_ANAKIN_T_1.0.1"' 'CONFIG_LOCALVERSION_AUTO=y' \
            'CONFIG_LTO_CLANG=y' 'CONFIG_THINLTO=y' 'CONFIG_CFI_CLANG=y' 'CONFIG_IKCONFIG=y' \
            'CONFIG_IKCONFIG_PROC=y' 'CONFIG_MODVERSIONS=y' 'CONFIG_SECURITY_SELINUX=y'; do
@@ -104,13 +110,13 @@ echo "Building ARM64 Image for $release"
 kmake "-j$jobs" -s Image
 cp "$out/arch/arm64/boot/Image" "$dist/Image"
 echo "IMAGE_BYTES=$(stat -c %s "$dist/Image")"
-grep -aFq 'Rakit5 WW242 K251 v2' "$dist/Image" || die 'Penanda kernel tidak ada.'
-grep -aFq "Linux version $release (rakit5@anakin-ww242)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
+grep -aFq 'Rakit5 WW242 K251 v3 AUDIT' "$dist/Image" || die 'Penanda kernel tidak ada.'
+grep -aFq "Linux version $release (rakit5@anakin-audit)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
 cp "$out/.config" "$dist/kernel.config"
 sh scripts/extract-ikconfig "$dist/Image" > "$build/embedded.config"
 cmp "$build/embedded.config" "$dist/kernel.config" || die "IKCONFIG bukan konfigurasi aktual."
 printf '%s\n' "kernel=$krevision" "clang=$crevision" "gcc64=$r64" "gcc32=$r32" "wireguard=$wgrev" > "$dist/sumber.txt"
-cp "$srcdir/identitas.patch" "$dist/"
+cp "$srcdir/identitas.patch" "$srcdir/build.sh" "$dist/"
 # Try to provide the two loadable modules for ABI analysis. No installer is included.
 if kmake "-j$jobs" -s modules; then
     find "$out" -type f \( -name focaltech_fts_rog2.ko -o -name sx932x_2nd.ko \) -exec cp '{}' "$dist/" \;
@@ -124,4 +130,4 @@ if [[ -f "$out/vmlinux" ]]; then
     llvm-nm "$out/vmlinux" | awk '$3 ~ /^__crc_/ {print $1,$2,$3}' > "$dist/crc.txt"
 fi
 ( cd "$dist" && sha256sum ./* > "$build/SHA256SUMS" && cp "$build/SHA256SUMS" . && cat SHA256SUMS )
-echo "Image ARM64 untuk pengujian. Jangan flash Image langsung ke partisi boot."
+echo 'K251 AUDIT for offline comparison only. Check module CRC and layout before any device test.'
