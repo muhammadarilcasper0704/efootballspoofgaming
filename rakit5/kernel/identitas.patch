@@ -1,0 +1,23 @@
+diff --git a/init/main.c b/init/main.c
+--- a/init/main.c
++++ b/init/main.c
+@@ -1425,6 +1425,7 @@ asmlinkage __visible void __init start_kernel(void)
+ 	boot_cpu_init();
+ 	page_address_init();
+ 	pr_notice("%s", linux_banner);
++	pr_info("Rakit5 WW242 K251 v2\n");
+ 	early_security_init();
+ 	setup_arch(&command_line);
+ 	setup_command_line(command_line);
+diff --git a/kernel/Makefile b/kernel/Makefile
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -131,7 +131,7 @@
+ $(obj)/configs.o: $(obj)/config_data.gz
+ 
+ targets += config_data.gz
+-$(obj)/config_data.gz: arch/arm64/configs/stock_defconfig FORCE
++$(obj)/config_data.gz: $(KCONFIG_CONFIG) FORCE
+ 	$(call if_changed,gzip)
+ 
+ filechk_cat = cat $<
