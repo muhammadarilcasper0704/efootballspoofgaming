@@ -72,15 +72,15 @@ export CLANG_TRIPLE=aarch64-linux-gnu-
 export CROSS_COMPILE="$build/gcc64/bin/aarch64-linux-android-"
 export CROSS_COMPILE_COMPAT="$build/gcc32/bin/arm-linux-androideabi-"
 export CROSS_COMPILE_ARM32="$CROSS_COMPILE_COMPAT"
-export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-guard KBUILD_BUILD_VERSION=4
+export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-guard2 KBUILD_BUILD_VERSION=5
 export LOCALVERSION=
 unset KBUILD_OUTPUT KCONFIG_CONFIG LLVM_IAS KCFLAGS LD CC DTC_EXT
 test -x "${CROSS_COMPILE}as" && test -x "${CROSS_COMPILE_COMPAT}as" || die "Binutils tidak lengkap."
 clang --version | grep -F 'clang version 14.0.7' || die 'Perlu Clang 14.0.7 r450784e.'
 cd "$src"
 patch --batch --forward --fuzz=0 -p1 -i "$srcdir/identitas.patch"
-sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v4 AUDIT EARLY/' init/main.c
-grep -Fq 'Rakit5 WW242 K251 v4 AUDIT EARLY' init/main.c || die 'Penanda tidak masuk.'
+sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v5 AUDIT EARLY/' init/main.c
+grep -Fq 'Rakit5 WW242 K251 v5 AUDIT EARLY' init/main.c || die 'Penanda tidak masuk.'
 # Opt-in K251 AUDIT guard. No user device inputs.
 cat > kernel/r5_logic.h <<'R5_LOGIC'
 /* SPDX-License-Identifier: GPL-2.0-only */
@@ -115,9 +115,9 @@ static unsigned int r5_seconds(const char *line, bool phone, bool virt)
 	if (r5_value(line, "r5guard=", "ram12") != 1 ||
 	    r5_value(line, "androidboot.hardware=", "qcom") != 1 ||
 	    r5_value(line, "androidboot.slot_suffix=", "_a") != 1 ||
-	    r5_value(line, "androidboot.flash.locked=", "0") != 1 ||
+	    r5_value(line, "androidboot.flash.locked=", "0") < 0 ||
 	    r5_value(line, "androidboot.force_normal_boot=", "1") != 1 ||
-	    r5_value(line, "androidboot.vbmeta.device_state=", "unlocked") < 0)
+	    r5_value(line, "androidboot.vbmeta.device_state=", "unlocked") != 1)
 		return 0;
 	regular = r5_value(line, "androidboot.mode=", "normal");
 	if (regular < 0 || strstr(line, "androidboot.mode=charger") ||
@@ -307,7 +307,8 @@ cat > "$build/r5_policy.c" <<'R5_HOST'
 #include <assert.h>
 #include <stdio.h>
 #include "r5_logic.h"
-#define NORMAL "androidboot.hardware=qcom androidboot.slot_suffix=_a androidboot.flash.locked=0 androidboot.force_normal_boot=1"
+#define BOARD_A "androidboot.hardware=qcom androidboot.slot_suffix=_a androidboot.force_normal_boot=1"
+#define NORMAL BOARD_A " androidboot.vbmeta.device_state=unlocked"
 #define OPT NORMAL " r5guard=ram12"
 #define VM "rakit5.qemu=isolated r5guard=vm18"
 static bool gesture(unsigned n, unsigned hold, unsigned t)
@@ -326,6 +327,12 @@ int main(void)
 {
 	assert(r5_seconds(NORMAL,1,0)==0);
 	assert(r5_seconds(OPT,1,0)==720);
+	assert(r5_seconds(OPT " androidboot.flash.locked=0",1,0)==720);
+	assert(!r5_seconds(BOARD_A " r5guard=ram12",1,0));
+	assert(!r5_seconds(BOARD_A " r5guard=ram12 androidboot.flash.locked=0",1,0));
+	assert(!r5_seconds(BOARD_A " r5guard=ram12 androidboot.vbmeta.device_state=locked",1,0));
+	assert(!r5_seconds(OPT " androidboot.bootmode=charger",1,0));
+	assert(!r5_seconds(OPT " androidboot.bootmode=recovery",1,0));
 	assert(r5_seconds(OPT " androidboot.mode=normal",1,0)==720);
 	assert(!r5_seconds(OPT " androidboot.mode=recovery",1,0));
 	assert(!r5_seconds(OPT " androidboot.mode=charger",1,0));
@@ -349,7 +356,7 @@ int main(void)
 	assert(!gesture(0,8000,4500));
 	assert(!gesture(3,1800,64000));
 	assert(!gesture(3,1800,0));
-	puts("R5EARLY host policy 25 cases OK");
+	puts("R5EARLY host policy 31 cases OK");
 	return 0;
 }
 R5_HOST
@@ -399,8 +406,8 @@ kmake "-j$jobs" -s Image
 cp "$out/arch/arm64/boot/Image" "$dist/Image"
 grep -aFq 'R5EARLY request bootloader' "$dist/Image" || die 'Penjaga tidak masuk.'
 echo "IMAGE_BYTES=$(stat -c %s "$dist/Image")"
-grep -aFq 'Rakit5 WW242 K251 v4 AUDIT EARLY' "$dist/Image" || die 'Penanda kernel tidak ada.'
-grep -aFq "Linux version $release (rakit5@anakin-guard)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
+grep -aFq 'Rakit5 WW242 K251 v5 AUDIT EARLY' "$dist/Image" || die 'Penanda kernel tidak ada.'
+grep -aFq "Linux version $release (rakit5@anakin-guard2)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
 cp "$out/.config" "$dist/kernel.config"
 sh scripts/extract-ikconfig "$dist/Image" > "$build/embedded.config"
 cmp "$build/embedded.config" "$dist/kernel.config" || die "IKCONFIG bukan konfigurasi aktual."
