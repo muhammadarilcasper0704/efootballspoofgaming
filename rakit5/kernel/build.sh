@@ -72,15 +72,15 @@ export CLANG_TRIPLE=aarch64-linux-gnu-
 export CROSS_COMPILE="$build/gcc64/bin/aarch64-linux-android-"
 export CROSS_COMPILE_COMPAT="$build/gcc32/bin/arm-linux-androideabi-"
 export CROSS_COMPILE_ARM32="$CROSS_COMPILE_COMPAT"
-export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-guard2 KBUILD_BUILD_VERSION=6
+export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-guard3 KBUILD_BUILD_VERSION=6
 export LOCALVERSION=
 unset KBUILD_OUTPUT KCONFIG_CONFIG LLVM_IAS KCFLAGS LD CC DTC_EXT
 test -x "${CROSS_COMPILE}as" && test -x "${CROSS_COMPILE_COMPAT}as" || die "Binutils tidak lengkap."
 clang --version | grep -F 'clang version 14.0.7' || die 'Perlu Clang 14.0.7 r450784e.'
 cd "$src"
 patch --batch --forward --fuzz=0 -p1 -i "$srcdir/identitas.patch"
-sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v6 PIE R2 AUDIT EARLY/' init/main.c
-grep -Fq 'Rakit5 WW242 K251 v6 PIE R2 AUDIT EARLY' init/main.c || die 'Penanda tidak masuk.'
+sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v6 PIE R3 AUDIT EARLY/' init/main.c
+grep -Fq 'Rakit5 WW242 K251 v6 PIE R3 AUDIT EARLY' init/main.c || die 'Penanda tidak masuk.'
 # Opt-in K251 AUDIT guard. No user device inputs.
 cat > kernel/r5_logic.h <<'R5_LOGIC'
 /* SPDX-License-Identifier: GPL-2.0-only */
@@ -162,6 +162,30 @@ static bool r5_edge(struct r5_sequence *s, unsigned int ms, bool press)
 	s->last = ms;
 	return ok;
 }
+
+/* Positive, bounded evidence of a userspace loop. No persisted state. */
+struct r5_faults {
+	unsigned int last_ms;
+	unsigned int count;
+};
+
+static void r5_record_fault(struct r5_faults *f, unsigned int ms)
+{
+	unsigned int gap = ms - f->last_ms;
+
+	if (f->count && gap < 4000)
+		return;
+	if (gap > 40000)
+		f->count = 0;
+	if (f->count < 4)
+		f->count++;
+	f->last_ms = ms;
+}
+
+static bool r5_recent_loop(const struct r5_faults *f, unsigned int ms)
+{
+	return f->count == 4 && ms - f->last_ms <= 40000;
+}
 R5_LOGIC
 cat > kernel/r5_early.c <<'R5_KERNEL'
 // SPDX-License-Identifier: GPL-2.0-only
@@ -194,32 +218,63 @@ static void r5_attempt(struct work_struct *work);
 static DECLARE_DELAYED_WORK(r5_timer, r5_attempt);
 static DECLARE_WORK(r5_rescue, r5_attempt);
 
-/* Only suppress a restart. Process names are not used for authorization. */
-static bool r5_busy(void)
+/* Process names only veto a reboot, they cannot request one. */
+enum r5_hold { R5_CLEAR, R5_SERVER, R5_BLOCK };
+static struct r5_faults r5_faults;
+static unsigned long r5_end;
+static bool r5_deferred;
+
+static enum r5_hold r5_busy(void)
 {
 	struct task_struct *p;
 	char name[TASK_COMM_LEN];
-	bool busy = false;
+	enum r5_hold hold = R5_CLEAR;
 
 	if (READ_ONCE(system_state) != SYSTEM_RUNNING)
-		return true;
+		return R5_BLOCK;
 	rcu_read_lock();
 	for_each_process(p) {
 		get_task_comm(name, p);
-		if (!strcmp(name, "system_server") || !strcmp(name, "charger") ||
-		    !strcmp(name, "fastbootd") || !strcmp(name, "recovery") ||
-		    !strncmp(name, "update_engine", 13) || !strcmp(name, "otad")) {
-			busy = true;
+		if (!strcmp(name, "charger") || !strcmp(name, "fastbootd") ||
+		    !strcmp(name, "recovery") || !strncmp(name, "update_engine", 13) ||
+		    !strcmp(name, "otad")) {
+			hold = R5_BLOCK;
 			break;
 		}
+		if (!strcmp(name, "system_server"))
+			hold = R5_SERVER;
 	}
 	rcu_read_unlock();
-	return busy;
+	return hold;
+}
+
+static bool r5_evidence(void)
+{
+	unsigned long flags;
+	bool fresh;
+
+	spin_lock_irqsave(&r5_lock, flags);
+	fresh = r5_recent_loop(&r5_faults, jiffies_to_msecs(jiffies - r5_start));
+	spin_unlock_irqrestore(&r5_lock, flags);
+	return fresh && time_before(jiffies, r5_end);
 }
 
 static ssize_t r5_done(struct kobject *k, struct kobj_attribute *a,
 		       const char *buf, size_t n)
 {
+	unsigned long flags;
+
+	if (sysfs_streq(buf, "retry")) {
+		/* Only Android init can attest a zygote restart. */
+		if (!is_global_init(current))
+			return -EPERM;
+		if (atomic_read(&r5_state) == R5_WAIT) {
+			spin_lock_irqsave(&r5_lock, flags);
+			r5_record_fault(&r5_faults, jiffies_to_msecs(jiffies - r5_start));
+			spin_unlock_irqrestore(&r5_lock, flags);
+		}
+		return n;
+	}
 	if (!sysfs_streq(buf, "done"))
 		return -EINVAL;
 	if (atomic_cmpxchg(&r5_state, R5_WAIT, R5_FINISHED) == R5_WAIT) {
@@ -233,15 +288,24 @@ static struct kobj_attribute r5_ack =
 
 static void r5_attempt(struct work_struct *work)
 {
+	bool timer = work == &r5_timer.work;
+	enum r5_hold hold;
+
 	if (atomic_read(&r5_state) != R5_WAIT)
 		return;
-	if (r5_busy())
+	hold = r5_busy();
+	if (hold == R5_BLOCK || (timer && r5_deferred && !r5_evidence()))
 		goto suppress;
+	if (hold == R5_SERVER)
+		goto busy_server;
 	ksys_sync();
 	if (!mutex_trylock(&system_transition_mutex))
 		goto suppress;
-	if (r5_busy()) {
+	hold = r5_busy();
+	if (hold != R5_CLEAR || (timer && r5_deferred && !r5_evidence())) {
 		mutex_unlock(&system_transition_mutex);
+		if (hold == R5_SERVER)
+			goto busy_server;
 		goto suppress;
 	}
 	if (atomic_cmpxchg(&r5_state, R5_WAIT, R5_REQUEST) == R5_WAIT) {
@@ -251,6 +315,17 @@ static void r5_attempt(struct work_struct *work)
 	}
 	mutex_unlock(&system_transition_mutex);
 	return;
+busy_server:
+	/* Only the timer may poll, only within the original boot window.
+	 * Recheck every veto, even after sync. Never reboot over a live server.
+	 */
+	if (timer && r5_evidence() && atomic_read(&r5_state) == R5_WAIT) {
+		if (!r5_deferred)
+			pr_info("R5EARLY repeated faults: waiting for server exit\n");
+		r5_deferred = true;
+		if (schedule_delayed_work(&r5_timer, msecs_to_jiffies(250)))
+			return;
+	}
 suppress:
 	if (atomic_cmpxchg(&r5_state, R5_WAIT, R5_FINISHED) == R5_WAIT)
 		pr_info("R5EARLY inhibited: userspace or transition\n");
@@ -290,6 +365,7 @@ static int __init r5_start_guard(void)
 		return 0;
 	}
 	WRITE_ONCE(r5_start, jiffies);
+	r5_end = r5_start + (sec + 45) * HZ;
 	atomic_set(&r5_state, R5_WAIT);
 	if (!schedule_delayed_work(&r5_timer, sec * HZ)) {
 		atomic_set(&r5_state, R5_FINISHED);
@@ -325,6 +401,20 @@ static bool gesture(unsigned n, unsigned hold, unsigned t)
 }
 int main(void)
 {
+	struct r5_faults faults = { 0 };
+	assert(!r5_recent_loop(&faults,0));
+	r5_record_fault(&faults,660000);
+	r5_record_fault(&faults,660100);
+	assert(faults.count == 1);
+	r5_record_fault(&faults,675000);
+	r5_record_fault(&faults,690000);
+	assert(!r5_recent_loop(&faults,690000));
+	r5_record_fault(&faults,705000);
+	assert(r5_recent_loop(&faults,720000));
+	assert(r5_recent_loop(&faults,745000));
+	assert(!r5_recent_loop(&faults,745001));
+	r5_record_fault(&faults,745001);
+	assert(faults.count == 1);
 	assert(r5_seconds(NORMAL,1,0)==0);
 	assert(r5_seconds(OPT,1,0)==720);
 	assert(r5_seconds(OPT " androidboot.flash.locked=0",1,0)==720);
@@ -356,7 +446,7 @@ int main(void)
 	assert(!gesture(0,8000,4500));
 	assert(!gesture(3,1800,64000));
 	assert(!gesture(3,1800,0));
-	puts("R5EARLY host policy 31 cases OK");
+	puts("R5EARLY host policy 38 cases OK");
 	return 0;
 }
 R5_HOST
@@ -413,8 +503,8 @@ kmake "-j$jobs" -s Image
 cp "$out/arch/arm64/boot/Image" "$dist/Image"
 grep -aFq 'R5EARLY request bootloader' "$dist/Image" || die 'Penjaga tidak masuk.'
 echo "IMAGE_BYTES=$(stat -c %s "$dist/Image")"
-grep -aFq 'Rakit5 WW242 K251 v6 PIE R2 AUDIT EARLY' "$dist/Image" || die 'Penanda kernel tidak ada.'
-grep -aFq "Linux version $release (rakit5@anakin-guard2)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
+grep -aFq 'Rakit5 WW242 K251 v6 PIE R3 AUDIT EARLY' "$dist/Image" || die 'Penanda kernel tidak ada.'
+grep -aFq "Linux version $release (rakit5@anakin-guard3)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
 cp "$out/.config" "$dist/kernel.config"
 sh scripts/extract-ikconfig "$dist/Image" > "$build/embedded.config"
 cmp "$build/embedded.config" "$dist/kernel.config" || die "IKCONFIG bukan konfigurasi aktual."
