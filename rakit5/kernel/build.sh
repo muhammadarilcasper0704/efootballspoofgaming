@@ -72,15 +72,15 @@ export CLANG_TRIPLE=aarch64-linux-gnu-
 export CROSS_COMPILE="$build/gcc64/bin/aarch64-linux-android-"
 export CROSS_COMPILE_COMPAT="$build/gcc32/bin/arm-linux-androideabi-"
 export CROSS_COMPILE_ARM32="$CROSS_COMPILE_COMPAT"
-export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-guard2 KBUILD_BUILD_VERSION=5
+export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-guard2 KBUILD_BUILD_VERSION=6
 export LOCALVERSION=
 unset KBUILD_OUTPUT KCONFIG_CONFIG LLVM_IAS KCFLAGS LD CC DTC_EXT
 test -x "${CROSS_COMPILE}as" && test -x "${CROSS_COMPILE_COMPAT}as" || die "Binutils tidak lengkap."
 clang --version | grep -F 'clang version 14.0.7' || die 'Perlu Clang 14.0.7 r450784e.'
 cd "$src"
 patch --batch --forward --fuzz=0 -p1 -i "$srcdir/identitas.patch"
-sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v5 AUDIT EARLY/' init/main.c
-grep -Fq 'Rakit5 WW242 K251 v5 AUDIT EARLY' init/main.c || die 'Penanda tidak masuk.'
+sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v6 PIE R2 AUDIT EARLY/' init/main.c
+grep -Fq 'Rakit5 WW242 K251 v6 PIE R2 AUDIT EARLY' init/main.c || die 'Penanda tidak masuk.'
 # Opt-in K251 AUDIT guard. No user device inputs.
 cat > kernel/r5_logic.h <<'R5_LOGIC'
 /* SPDX-License-Identifier: GPL-2.0-only */
@@ -386,10 +386,17 @@ kmake() {
         HOSTAR="$clang/bin/llvm-ar" HOSTLD="$clang/bin/ld.lld" "$@"
 }
 kmake kirisakura_defconfig
-# FCM 5, kernel_config_r_5.4 for Android 14 AP2A. Record the real Kconfig output.
+# Pie lab only. Re-audit module CRCs and rt scheduling before any device test.
 cp "$out/.config" "$build/before-audit.config"
-bash scripts/config --file "$out/.config" --enable AUDIT
+# Separate experimental Pie target. Verify the resolved Kconfig before compilation.
+bash scripts/config --file "$out/.config" --enable AUDIT --enable RT_GROUP_SCHED
 kmake olddefconfig
+for required in 'CONFIG_CGROUP_SCHED=y' 'CONFIG_RT_GROUP_SCHED=y' 'CONFIG_SCHED_WALT=y' \
+        'CONFIG_ANDROID_BINDER_IPC=y' 'CONFIG_ANDROID_BINDERFS=y' \
+        'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' \
+        'CONFIG_COMPAT=y' 'CONFIG_FS_ENCRYPTION=y' 'CONFIG_DM_DEFAULT_KEY=y'; do
+    grep -Fxq "$required" "$out/.config" || die "K251 Pie config unavailable. $required"
+done
 diff -u "$build/before-audit.config" "$out/.config" > "$dist/audit.diff" || [[ $? == 1 ]]
 for key in 'CONFIG_AUDIT=y' 'CONFIG_AUDITSYSCALL=y' 'CONFIG_MACH_ASUS_ZS673KS=y' 'CONFIG_ARCH_LAHAINA=y' 'CONFIG_WIREGUARD=y' 'CONFIG_CLANG_VERSION=140007' \
            'CONFIG_LOCALVERSION="-Kirisakura_ANAKIN_T_1.0.1"' 'CONFIG_LOCALVERSION_AUTO=y' \
@@ -406,7 +413,7 @@ kmake "-j$jobs" -s Image
 cp "$out/arch/arm64/boot/Image" "$dist/Image"
 grep -aFq 'R5EARLY request bootloader' "$dist/Image" || die 'Penjaga tidak masuk.'
 echo "IMAGE_BYTES=$(stat -c %s "$dist/Image")"
-grep -aFq 'Rakit5 WW242 K251 v5 AUDIT EARLY' "$dist/Image" || die 'Penanda kernel tidak ada.'
+grep -aFq 'Rakit5 WW242 K251 v6 PIE R2 AUDIT EARLY' "$dist/Image" || die 'Penanda kernel tidak ada.'
 grep -aFq "Linux version $release (rakit5@anakin-guard2)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
 cp "$out/.config" "$dist/kernel.config"
 sh scripts/extract-ikconfig "$dist/Image" > "$build/embedded.config"
