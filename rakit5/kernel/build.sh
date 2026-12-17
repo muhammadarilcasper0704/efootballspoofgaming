@@ -72,15 +72,303 @@ export CLANG_TRIPLE=aarch64-linux-gnu-
 export CROSS_COMPILE="$build/gcc64/bin/aarch64-linux-android-"
 export CROSS_COMPILE_COMPAT="$build/gcc32/bin/arm-linux-androideabi-"
 export CROSS_COMPILE_ARM32="$CROSS_COMPILE_COMPAT"
-export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-audit KBUILD_BUILD_VERSION=3
+export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-guard KBUILD_BUILD_VERSION=4
 export LOCALVERSION=
 unset KBUILD_OUTPUT KCONFIG_CONFIG LLVM_IAS KCFLAGS LD CC DTC_EXT
 test -x "${CROSS_COMPILE}as" && test -x "${CROSS_COMPILE_COMPAT}as" || die "Binutils tidak lengkap."
 clang --version | grep -F 'clang version 14.0.7' || die 'Perlu Clang 14.0.7 r450784e.'
 cd "$src"
 patch --batch --forward --fuzz=0 -p1 -i "$srcdir/identitas.patch"
-sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v3 AUDIT/' init/main.c
-grep -Fq 'Rakit5 WW242 K251 v3 AUDIT' init/main.c || die 'Penanda tidak masuk.'
+sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v4 AUDIT EARLY/' init/main.c
+grep -Fq 'Rakit5 WW242 K251 v4 AUDIT EARLY' init/main.c || die 'Penanda tidak masuk.'
+# Opt-in K251 AUDIT guard. No user device inputs.
+cat > kernel/r5_logic.h <<'R5_LOGIC'
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Shared with the host tests. No parsing by substring. */
+static int r5_value(const char *line, const char *name, const char *val)
+{
+	const size_t n = strlen(name), v = strlen(val);
+	int seen = 0;
+	while (*line) {
+		const char *end;
+		while (*line == ' ' || *line == '\t')
+			line++;
+		end = line + strcspn(line, " \t");
+		if ((size_t)(end - line) >= n && !memcmp(line, name, n)) {
+			if (seen || (size_t)(end - line) != n + v || memcmp(line + n, val, v))
+				return -1;
+			seen = 1;
+		}
+		line = end;
+	}
+	return seen;
+}
+
+static unsigned int r5_seconds(const char *line, bool phone, bool virt)
+{
+	int regular;
+	if (!line || phone == virt || strchr(line, '"'))
+		return 0;
+	if (virt)
+		return r5_value(line, "rakit5.qemu=", "isolated") == 1 &&
+		       r5_value(line, "r5guard=", "vm18") == 1 ? 18 : 0;
+	if (r5_value(line, "r5guard=", "ram12") != 1 ||
+	    r5_value(line, "androidboot.hardware=", "qcom") != 1 ||
+	    r5_value(line, "androidboot.slot_suffix=", "_a") != 1 ||
+	    r5_value(line, "androidboot.flash.locked=", "0") != 1 ||
+	    r5_value(line, "androidboot.force_normal_boot=", "1") != 1 ||
+	    r5_value(line, "androidboot.vbmeta.device_state=", "unlocked") < 0)
+		return 0;
+	regular = r5_value(line, "androidboot.mode=", "normal");
+	if (regular < 0 || strstr(line, "androidboot.mode=charger") ||
+	    strstr(line, "androidboot.mode=recovery") ||
+	    strstr(line, "androidboot.mode=fastboot") ||
+	    strstr(line, "androidboot.bootmode=charger") ||
+	    strstr(line, "androidboot.bootmode=recovery") ||
+	    strstr(line, "androidboot.bootmode=fastboot"))
+		return 0;
+	return 720;
+}
+
+struct r5_sequence {
+	unsigned int n;
+	unsigned int last;
+	bool pressed;
+};
+
+/* Three short taps, then one distinct hold, released before the OEM 3 s timer. */
+static bool r5_edge(struct r5_sequence *s, unsigned int ms, bool press)
+{
+	unsigned int gap = ms - s->last;
+	bool ok = false;
+	if (ms < 3000 || ms > 65000 || press == s->pressed) {
+		s->n = 0;
+		s->pressed = false;
+		s->last = ms;
+		return false;
+	}
+	if (press) {
+		if (s->n && (gap < 80 || gap > 1250))
+			s->n = 0;
+	} else if (s->n == 3) {
+		ok = gap >= 1400 && gap <= 2400;
+		s->n = 0;
+	} else if (gap >= 70 && gap <= 600) {
+		s->n++;
+	} else {
+		s->n = 0;
+	}
+	s->pressed = press;
+	s->last = ms;
+	return ok;
+}
+R5_LOGIC
+cat > kernel/r5_early.c <<'R5_KERNEL'
+// SPDX-License-Identifier: GPL-2.0-only
+/* Rakit 5. Experimental, opt-in, one request per marked RAM boot.
+ * No persist, no raw block IO, no slot selection and no change to panic paths.
+ */
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/atomic.h>
+#include <linux/jiffies.h>
+#include <linux/kobject.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/reboot.h>
+#include <linux/sched/signal.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/suspend.h>
+#include <linux/syscalls.h>
+#include <linux/sysfs.h>
+#include <linux/workqueue.h>
+#include "r5_logic.h"
+
+enum { R5_OFF, R5_WAIT, R5_FINISHED, R5_REQUEST };
+static atomic_t r5_state = ATOMIC_INIT(R5_OFF);
+static unsigned long r5_start;
+static DEFINE_SPINLOCK(r5_lock);
+static struct r5_sequence r5_seq;
+static void r5_attempt(struct work_struct *work);
+static DECLARE_DELAYED_WORK(r5_timer, r5_attempt);
+static DECLARE_WORK(r5_rescue, r5_attempt);
+
+/* Only suppress a restart. Process names are not used for authorization. */
+static bool r5_busy(void)
+{
+	struct task_struct *p;
+	char name[TASK_COMM_LEN];
+	bool busy = false;
+
+	if (READ_ONCE(system_state) != SYSTEM_RUNNING)
+		return true;
+	rcu_read_lock();
+	for_each_process(p) {
+		get_task_comm(name, p);
+		if (!strcmp(name, "system_server") || !strcmp(name, "charger") ||
+		    !strcmp(name, "fastbootd") || !strcmp(name, "recovery") ||
+		    !strncmp(name, "update_engine", 13) || !strcmp(name, "otad")) {
+			busy = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return busy;
+}
+
+static ssize_t r5_done(struct kobject *k, struct kobj_attribute *a,
+		       const char *buf, size_t n)
+{
+	if (!sysfs_streq(buf, "done"))
+		return -EINVAL;
+	if (atomic_cmpxchg(&r5_state, R5_WAIT, R5_FINISHED) == R5_WAIT) {
+		cancel_delayed_work(&r5_timer);
+		pr_info("R5EARLY stopped by boot completion\n");
+	}
+	return n;
+}
+static struct kobj_attribute r5_ack =
+	__ATTR(r5_boot_done, 0200, NULL, r5_done);
+
+static void r5_attempt(struct work_struct *work)
+{
+	if (atomic_read(&r5_state) != R5_WAIT)
+		return;
+	if (r5_busy())
+		goto suppress;
+	ksys_sync();
+	if (!mutex_trylock(&system_transition_mutex))
+		goto suppress;
+	if (r5_busy()) {
+		mutex_unlock(&system_transition_mutex);
+		goto suppress;
+	}
+	if (atomic_cmpxchg(&r5_state, R5_WAIT, R5_REQUEST) == R5_WAIT) {
+		pr_emerg("R5EARLY request bootloader (%s)\n",
+			 work == &r5_rescue ? "key" : "timer");
+		kernel_restart("bootloader");
+	}
+	mutex_unlock(&system_transition_mutex);
+	return;
+suppress:
+	if (atomic_cmpxchg(&r5_state, R5_WAIT, R5_FINISHED) == R5_WAIT)
+		pr_info("R5EARLY inhibited: userspace or transition\n");
+}
+
+/* Called only by the built-in PMIC volume-down driver, never by uinput. */
+void r5_volume_down(bool pressed);
+void r5_volume_down(bool pressed)
+{
+	unsigned long flags, start, elapsed;
+	bool hit;
+
+	if (atomic_read(&r5_state) != R5_WAIT)
+		return;
+	start = READ_ONCE(r5_start);
+	elapsed = jiffies - start;
+	if (elapsed > 65 * HZ)
+		return;
+	spin_lock_irqsave(&r5_lock, flags);
+	hit = r5_edge(&r5_seq, jiffies_to_msecs(elapsed), pressed);
+	spin_unlock_irqrestore(&r5_lock, flags);
+	if (hit)
+		schedule_work(&r5_rescue);
+}
+
+static int __init r5_start_guard(void)
+{
+	unsigned int sec = r5_seconds(saved_command_line,
+				      of_machine_is_compatible("qcom,lahaina"),
+				      of_machine_is_compatible("linux,dummy-virt"));
+	if (!sec) {
+		pr_info("R5EARLY disabled\n");
+		return 0;
+	}
+	if (!kernel_kobj || sysfs_create_file(kernel_kobj, &r5_ack.attr)) {
+		pr_warn("R5EARLY disabled: no cancellation channel\n");
+		return 0;
+	}
+	WRITE_ONCE(r5_start, jiffies);
+	atomic_set(&r5_state, R5_WAIT);
+	if (!schedule_delayed_work(&r5_timer, sec * HZ)) {
+		atomic_set(&r5_state, R5_FINISHED);
+		return 0;
+	}
+	pr_info("R5EARLY armed %u seconds\n", sec);
+	return 0;
+}
+late_initcall(r5_start_guard);
+R5_KERNEL
+cat > "$build/r5_policy.c" <<'R5_HOST'
+// SPDX-License-Identifier: GPL-2.0-only
+#include <stdbool.h>
+#include <string.h>
+#include <assert.h>
+#include <stdio.h>
+#include "r5_logic.h"
+#define NORMAL "androidboot.hardware=qcom androidboot.slot_suffix=_a androidboot.flash.locked=0 androidboot.force_normal_boot=1"
+#define OPT NORMAL " r5guard=ram12"
+#define VM "rakit5.qemu=isolated r5guard=vm18"
+static bool gesture(unsigned n, unsigned hold, unsigned t)
+{
+	struct r5_sequence v = { 0 };
+	unsigned i;
+	for (i=0; i<n; ++i) {
+		assert(!r5_edge(&v,t,true));
+		assert(!r5_edge(&v,t+200,false));
+		t+=500;
+	}
+	assert(!r5_edge(&v,t,true));
+	return r5_edge(&v,t+hold,false);
+}
+int main(void)
+{
+	assert(r5_seconds(NORMAL,1,0)==0);
+	assert(r5_seconds(OPT,1,0)==720);
+	assert(r5_seconds(OPT " androidboot.mode=normal",1,0)==720);
+	assert(!r5_seconds(OPT " androidboot.mode=recovery",1,0));
+	assert(!r5_seconds(OPT " androidboot.mode=charger",1,0));
+	assert(!r5_seconds(OPT " androidboot.mode=fastboot",1,0));
+	assert(!r5_seconds(OPT " androidboot.flash.locked=1",1,0));
+	assert(!r5_seconds(OPT " androidboot.slot_suffix=_b",1,0));
+	assert(!r5_seconds(OPT " androidboot.force_normal_boot=0",1,0));
+	assert(!r5_seconds(OPT " androidboot.vbmeta.device_state=locked",1,0));
+	assert(!r5_seconds(OPT "x",1,0));
+	assert(!r5_seconds(OPT " r5guard=ram12",1,0));
+	assert(!r5_seconds(OPT,0,0));
+	assert(!r5_seconds(OPT,0,1));
+	assert(!r5_seconds(OPT,1,1));
+	assert(!r5_seconds(VM,1,0));
+	assert(!r5_seconds("r5guard=vm18",0,1));
+	assert(r5_seconds(VM,0,1)==18);
+	assert(gesture(3,1800,4500));
+	assert(!gesture(2,1800,4500));
+	assert(!gesture(3,3000,4500));
+	assert(!gesture(3,500,4500));
+	assert(!gesture(0,8000,4500));
+	assert(!gesture(3,1800,64000));
+	assert(!gesture(3,1800,0));
+	puts("R5EARLY host policy 25 cases OK");
+	return 0;
+}
+R5_HOST
+printf '\nobj-y += r5_early.o\n' >> kernel/Makefile
+python3 - <<'R5_ATTACH'
+from pathlib import Path
+p=Path("drivers/input/misc/qpnp-power-on.c")
+src=p.read_text(encoding='latin1')
+line="#include <linux/input.h>"
+event="\tinput_report_key(pon->pon_input, cfg->key_code, key_status);"
+if src.count(line)!=1 or src.count(event)!=1:
+    raise SystemExit("Unexpected PMIC input source")
+src=src.replace(line, line+"\nextern void r5_volume_down(bool pressed);")
+src=src.replace(event, event+"\n\tif (cfg->key_code == KEY_VOLUMEDOWN && !!key_status != !!cfg->old_state)\n\t\tr5_volume_down(!!key_status);")
+p.write_text(src,encoding='latin1')
+R5_ATTACH
+cp kernel/r5_early.c kernel/r5_logic.h "$build/r5_policy.c" "$dist/"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$dist" "$dist/r5_policy.c" -o "$build/r5_check"
+"$build/r5_check" | tee "$dist/host-test.txt"
 # Keep the existing UTS release for the vendor modules. Identify our build using /proc/version.
 printf '%s\n' '-18629-g6928989c2863' > .scmversion
 kmake() {
@@ -109,9 +397,10 @@ grep -Fxq "#define UTS_RELEASE \"$release\"" "$out/include/generated/utsrelease.
 echo "Building ARM64 Image for $release"
 kmake "-j$jobs" -s Image
 cp "$out/arch/arm64/boot/Image" "$dist/Image"
+grep -aFq 'R5EARLY request bootloader' "$dist/Image" || die 'Penjaga tidak masuk.'
 echo "IMAGE_BYTES=$(stat -c %s "$dist/Image")"
-grep -aFq 'Rakit5 WW242 K251 v3 AUDIT' "$dist/Image" || die 'Penanda kernel tidak ada.'
-grep -aFq "Linux version $release (rakit5@anakin-audit)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
+grep -aFq 'Rakit5 WW242 K251 v4 AUDIT EARLY' "$dist/Image" || die 'Penanda kernel tidak ada.'
+grep -aFq "Linux version $release (rakit5@anakin-guard)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
 cp "$out/.config" "$dist/kernel.config"
 sh scripts/extract-ikconfig "$dist/Image" > "$build/embedded.config"
 cmp "$build/embedded.config" "$dist/kernel.config" || die "IKCONFIG bukan konfigurasi aktual."
