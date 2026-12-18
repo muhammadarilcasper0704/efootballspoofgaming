@@ -72,15 +72,171 @@ export CLANG_TRIPLE=aarch64-linux-gnu-
 export CROSS_COMPILE="$build/gcc64/bin/aarch64-linux-android-"
 export CROSS_COMPILE_COMPAT="$build/gcc32/bin/arm-linux-androideabi-"
 export CROSS_COMPILE_ARM32="$CROSS_COMPILE_COMPAT"
-export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-guard3 KBUILD_BUILD_VERSION=6
+export KBUILD_BUILD_USER=rakit5 KBUILD_BUILD_HOST=anakin-guard4 KBUILD_BUILD_VERSION=6
 export LOCALVERSION=
 unset KBUILD_OUTPUT KCONFIG_CONFIG LLVM_IAS KCFLAGS LD CC DTC_EXT
 test -x "${CROSS_COMPILE}as" && test -x "${CROSS_COMPILE_COMPAT}as" || die "Binutils tidak lengkap."
 clang --version | grep -F 'clang version 14.0.7' || die 'Perlu Clang 14.0.7 r450784e.'
 cd "$src"
 patch --batch --forward --fuzz=0 -p1 -i "$srcdir/identitas.patch"
-sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v6 PIE R3 AUDIT EARLY/' init/main.c
-grep -Fq 'Rakit5 WW242 K251 v6 PIE R3 AUDIT EARLY' init/main.c || die 'Penanda tidak masuk.'
+# R4. Two exact public source changes only. No device image.
+check d7d7a64d1727a93df119a8c3b35355aeb0faacd39eabd7e8bffe3d46abd3100e drivers/bluetooth/btpower.c
+cat > "$dist/btpower-lifecycle.patch" <<'R4_PATCH_0'
+--- a/drivers/bluetooth/btpower.c
++++ b/drivers/bluetooth/btpower.c
+@@ -22,6 +22,7 @@
+ #include <linux/clk.h>
+ #include <linux/uaccess.h>
+ #include <linux/btpower.h>
++#include <linux/mutex.h>
+ #include <linux/of_device.h>
+ #include <soc/qcom/cmd-db.h>
+ 
+@@ -955,7 +956,10 @@
+ 	return 0;
+ }
+ 
+-static int bt_power_probe(struct platform_device *pdev)
++/* The char device may exist without a bound platform device. */
++static DEFINE_MUTEX(bt_lifecycle_lock);
++
++static int bt_power_probe_locked(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+ 	int itr;
+@@ -995,10 +999,12 @@
+ 		pwr_state = 0;
+ 	} else {
+ 		pr_err("%s: Failed to get platform data\n", __func__);
++		ret = -ENODEV;
+ 		goto free_pdata;
+ 	}
+ 
+-	if (bluetooth_power_rfkill_probe(pdev) < 0)
++	ret = bluetooth_power_rfkill_probe(pdev);
++	if (ret < 0)
+ 		goto free_pdata;
+ 
+ 	btpdev = pdev;
+@@ -1008,18 +1014,40 @@
+ 	return 0;
+ 
+ free_pdata:
++	if (pdev->dev.platform_data == bt_power_pdata)
++		pdev->dev.platform_data = NULL;
+ 	kfree(bt_power_pdata);
++	bt_power_pdata = NULL;
+ 	return ret;
+ }
+ 
++static int bt_power_probe(struct platform_device *pdev)
++{
++	int ret;
++
++	mutex_lock(&bt_lifecycle_lock);
++	ret = btpdev ? -EBUSY : bt_power_probe_locked(pdev);
++	mutex_unlock(&bt_lifecycle_lock);
++	return ret;
++}
++
+ static int bt_power_remove(struct platform_device *pdev)
+ {
+ 	dev_dbg(&pdev->dev, "%s\n", __func__);
+ 
++	mutex_lock(&bt_lifecycle_lock);
++	if (btpdev != pdev) {
++		mutex_unlock(&bt_lifecycle_lock);
++		return -ENODEV;
++	}
++	btpdev = NULL;
+ 	bluetooth_power_rfkill_remove(pdev);
+ 	bt_power_vreg_put();
+-
++	if (pdev->dev.platform_data == bt_power_pdata)
++		pdev->dev.platform_data = NULL;
+ 	kfree(bt_power_pdata);
++	bt_power_pdata = NULL;
++	mutex_unlock(&bt_lifecycle_lock);
+ 
+ 	return 0;
+ }
+@@ -1081,7 +1109,7 @@
+ 	}
+ }
+ 
+-static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++static long bt_ioctl_locked(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+ 	int ret = 0, pwr_cntrl = 0;
+ 	int chipset_version = 0;
+@@ -1199,6 +1227,19 @@
+ 	return ret;
+ }
+ 
++static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	long ret;
++
++	mutex_lock(&bt_lifecycle_lock);
++	if (!btpdev || !bt_power_pdata)
++		ret = -ENODEV;
++	else
++		ret = bt_ioctl_locked(file, cmd, arg);
++	mutex_unlock(&bt_lifecycle_lock);
++	return ret;
++}
++
+ static struct platform_driver bt_power_driver = {
+ 	.probe = bt_power_probe,
+ 	.remove = bt_power_remove,
+R4_PATCH_0
+check 850f80e7180980dfb4b139f2edf044432dfd5fe25b0ff6b3794afe9e2138f863 "$dist/btpower-lifecycle.patch"
+patch --batch --forward --fuzz=0 -p1 -i "$dist/btpower-lifecycle.patch"
+check fa738261717752bc5e0b5699bdcb7234569b2951b9f1e78685f8ee4fa6df0735 drivers/bluetooth/btpower.c
+check fe664e7425b0828ee53e1cdacf616898c09444fb4c10df951c5755f9ad5b59e6 security/selinux/selinuxfs.c
+cat > "$dist/K251-Enforcing.patch" <<'R4_PATCH_1'
+--- a/security/selinux/selinuxfs.c
++++ b/security/selinux/selinuxfs.c
+@@ -231,4 +231,10 @@
+ 		goto out;
+ 
++	/* Rakit 5: allow only a return to enforcing for diagnostic domains. */
++	if (new_value != 0) {
++		length = -EPERM;
++		goto out;
++	}
++
+ 	if (new_value != security_get_aps(state)) {
+ 		security_set_aps(state,new_value);
+@@ -289,4 +295,10 @@
+ 		goto out;
+ 
++	/* Rakit 5: allow only a return to enforcing for diagnostic domains. */
++	if (new_value != 0) {
++		length = -EPERM;
++		goto out;
++	}
++
+ 	if (new_value != security_get_asus(state)) {
+ 		security_set_asus(state,new_value);
+@@ -346,4 +358,10 @@
+ 	if (sscanf(page, "%d", &new_value) != 1)
+ 		goto out;
++
++	/* Rakit 5: allow only a return to enforcing for diagnostic domains. */
++	if (new_value != 0) {
++		length = -EPERM;
++		goto out;
++	}
+ 
+ 	if (new_value != security_get_debug(state)) {
+R4_PATCH_1
+check 8e8984068d22311506799ff9c02b8dbb6bc40bc42a128ce12249bf078dd6b18d "$dist/K251-Enforcing.patch"
+patch --batch --forward --fuzz=0 -p1 -i "$dist/K251-Enforcing.patch"
+check 838825bb44f98f8b2fabc1a0921ff00c78b7451211104e217c4a10e79524f2d1 security/selinux/selinuxfs.c
+echo "R4 driver and diagnostic checks passed"
+sed -i 's/Rakit5 WW242 K251 v2/Rakit5 WW242 K251 v6 PIE R4 AUDIT EARLY/' init/main.c
+grep -Fq 'Rakit5 WW242 K251 v6 PIE R4 AUDIT EARLY' init/main.c || die 'Penanda tidak masuk.'
 # Opt-in K251 AUDIT guard. No user device inputs.
 cat > kernel/r5_logic.h <<'R5_LOGIC'
 /* SPDX-License-Identifier: GPL-2.0-only */
@@ -503,8 +659,8 @@ kmake "-j$jobs" -s Image
 cp "$out/arch/arm64/boot/Image" "$dist/Image"
 grep -aFq 'R5EARLY request bootloader' "$dist/Image" || die 'Penjaga tidak masuk.'
 echo "IMAGE_BYTES=$(stat -c %s "$dist/Image")"
-grep -aFq 'Rakit5 WW242 K251 v6 PIE R3 AUDIT EARLY' "$dist/Image" || die 'Penanda kernel tidak ada.'
-grep -aFq "Linux version $release (rakit5@anakin-guard3)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
+grep -aFq 'Rakit5 WW242 K251 v6 PIE R4 AUDIT EARLY' "$dist/Image" || die 'Penanda kernel tidak ada.'
+grep -aFq "Linux version $release (rakit5@anakin-guard4)" "$dist/Image" || die 'Identitas kernel hasil build tidak sesuai.'
 cp "$out/.config" "$dist/kernel.config"
 sh scripts/extract-ikconfig "$dist/Image" > "$build/embedded.config"
 cmp "$build/embedded.config" "$dist/kernel.config" || die "IKCONFIG bukan konfigurasi aktual."
